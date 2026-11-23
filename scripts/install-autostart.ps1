@@ -16,11 +16,13 @@ param([switch]$Remove)
 
 $taskName = "WhatsAppCRM-Stack"
 $publishTaskName = "WhatsAppCRM-PublishUrl"
+$awakeTaskName = "WhatsAppCRM-KeepAwake"
 $script = Join-Path $PSScriptRoot "start-all.ps1"
 $publishScript = Join-Path $PSScriptRoot "publish-bridge-url.ps1"
+$awakeScript = Join-Path $PSScriptRoot "keep-awake.ps1"
 
 if ($Remove) {
-  foreach ($name in @($taskName, $publishTaskName)) {
+  foreach ($name in @($taskName, $publishTaskName, $awakeTaskName)) {
     Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
     Write-Host "Removed scheduled task '$name'."
   }
@@ -29,6 +31,7 @@ if ($Remove) {
 
 if (-not (Test-Path $script)) { throw "start-all.ps1 not found next to this script." }
 if (-not (Test-Path $publishScript)) { throw "publish-bridge-url.ps1 not found next to this script." }
+if (-not (Test-Path $awakeScript)) { throw "keep-awake.ps1 not found next to this script." }
 
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
   -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Quiet"
@@ -74,3 +77,24 @@ Write-Host "Installed scheduled task '$publishTaskName'."
 Write-Host "  - runs at logon"
 Write-Host "  - re-checks every 2 minutes"
 Write-Host "  - log: logs\stack.log"
+
+# Keep Windows awake while the bridge is hosted here. The power plan is set to
+# "never sleep", but vendor utilities or a policy refresh can undo that; this
+# process asks Windows not to idle-suspend and re-asserts the request.
+$awakeAction = New-ScheduledTaskAction -Execute "powershell.exe" `
+  -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$awakeScript`""
+
+$awakeTriggers = @(
+  (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
+)
+
+$awakeSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
+  -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+
+Register-ScheduledTask -TaskName $awakeTaskName -Action $awakeAction -Trigger $awakeTriggers -Settings $awakeSettings `
+  -Principal $principal -Force `
+  -Description "Prevents Windows idle-sleep while the WhatsApp bridge is hosted on this PC." | Out-Null
+
+Write-Host "Installed scheduled task '$awakeTaskName'."
+Write-Host "  - runs at logon and stays running (no idle sleep)"
