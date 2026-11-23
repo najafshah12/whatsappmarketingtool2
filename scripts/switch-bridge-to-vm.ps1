@@ -46,13 +46,18 @@ Write-Host "     app reachable: $($result.reachable)" -ForegroundColor Green
 if ($result.reachable -ne "yes") { Write-Host "     warning: the app could not reach it yet (DNS/cert still warming up)." -ForegroundColor Yellow }
 
 if (-not $KeepLocalWatchdog) {
-  Write-Host "3/3  Disabling the local tunnel watchdog (WhatsAppCRM-Stack) ..." -ForegroundColor Cyan
-  $task = Get-ScheduledTask -TaskName "WhatsAppCRM-Stack" -ErrorAction SilentlyContinue
-  if ($task) {
-    Disable-ScheduledTask -TaskName "WhatsAppCRM-Stack" | Out-Null
-    Write-Host "     disabled - the PC tunnel will no longer overwrite the VM URL" -ForegroundColor Green
-  } else {
-    Write-Host "     no scheduled task found (nothing to disable)" -ForegroundColor Yellow
+  Write-Host "3/3  Disabling local tunnel tasks (stack + URL publisher) ..." -ForegroundColor Cyan
+  $found = $false
+  foreach ($name in @("WhatsAppCRM-Stack", "WhatsAppCRM-PublishUrl")) {
+    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    if ($task) {
+      Disable-ScheduledTask -TaskName $name | Out-Null
+      Write-Host "     disabled $name - it can no longer overwrite the VM URL" -ForegroundColor Green
+      $found = $true
+    }
+  }
+  if (-not $found) {
+    Write-Host "     no scheduled tasks found (nothing to disable)" -ForegroundColor Yellow
   }
 } else {
   Write-Host "3/3  Keeping the local watchdog (as requested)." -ForegroundColor Yellow

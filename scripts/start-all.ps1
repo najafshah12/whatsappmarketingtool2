@@ -166,6 +166,11 @@ try {
     Write-Log "tunnel restarted: $newUrl"
     [System.IO.File]::WriteAllText($cacheFile, $newUrl)
 
+    # Publish immediately. A fresh quick tunnel can take minutes to answer, and
+    # if the PC sleeps or the run is killed in that window the app would keep
+    # pointing at the dead URL. The retry below only confirms it.
+    $published = Publish-BridgeUrl $newUrl
+
     $ready = $false
     for ($i = 0; $i -lt 40; $i++) {
       Start-Sleep -Seconds 3
@@ -176,9 +181,9 @@ try {
       # let the next 3-minute cycle confirm it.
       Write-Log "new tunnel URL not answering yet: $newUrl"
       Say "tunnel   : still warming up, keeping it"
+    } elseif (-not $published) {
+      $published = Publish-BridgeUrl $newUrl
     }
-
-    $published = Publish-BridgeUrl $newUrl
     if ($published) {
       Say "app      : bridge URL switched live (no redeploy needed)"
     } elseif (Test-Path $vercel) {
