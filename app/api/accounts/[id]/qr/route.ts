@@ -25,9 +25,16 @@ export async function GET(_: Request, { params }: { params: Promise<{ id: string
     // needs the bridge to (re)open a socket before it can emit a QR.
     if (state.status === "not_started" || state.status === "disconnected") {
       await bridgeStartSession(account.bridgeSessionId);
-      // The bridge needs a moment to open the socket and emit the first QR.
-      await new Promise(resolve => setTimeout(resolve, 2500));
-      state = await bridgeQr(account.bridgeSessionId);
+      // The first Baileys handshake can take a few seconds. Poll instead of
+      // waiting a fixed 2.5s: returning an empty QR makes the dialog look dead,
+      // and the next poll restarts the socket again, so the session never gets
+      // the chance to stabilise.
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 1_000));
+        state = await bridgeQr(account.bridgeSessionId);
+        if (state.status === "connected" || (state.status === "qr_ready" && state.qr)) break;
+      }
     }
 
     const status = bridgeAccountStatus(state.status);
