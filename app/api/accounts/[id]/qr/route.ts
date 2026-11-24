@@ -21,9 +21,11 @@ export async function GET(_: Request, { params }: { params: Promise<{ id: string
     }
 
     let state = await bridgeQr(account.bridgeSessionId);
-    // A brand new session, or one that dropped / was logged out on the phone,
-    // needs the bridge to (re)open a socket before it can emit a QR.
-    if (state.status === "not_started" || state.status === "disconnected") {
+    // Only a session that was never started needs a socket. "disconnected" is a
+    // normal 3-5 second gap between two QR rotations and the bridge reconnects on
+    // its own; starting it on every poll recycled the socket every 3 seconds, so
+    // the QR changed faster than the phone could ever scan it.
+    if (state.status === "not_started") {
       await bridgeStartSession(account.bridgeSessionId);
       // The first Baileys handshake can take a few seconds. Poll instead of
       // waiting a fixed 2.5s: returning an empty QR makes the dialog look dead,

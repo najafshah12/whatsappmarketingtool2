@@ -18,7 +18,7 @@ $taskName = "WhatsAppCRM-Stack"
 $publishTaskName = "WhatsAppCRM-PublishUrl"
 $awakeTaskName = "WhatsAppCRM-KeepAwake"
 $script = Join-Path $PSScriptRoot "start-all.ps1"
-$publishScript = Join-Path $PSScriptRoot "publish-bridge-url.ps1"
+$publishScript = Join-Path $PSScriptRoot "watch-tunnel.ps1"
 $awakeScript = Join-Path $PSScriptRoot "keep-awake.ps1"
 
 if ($Remove) {
@@ -30,7 +30,7 @@ if ($Remove) {
 }
 
 if (-not (Test-Path $script)) { throw "start-all.ps1 not found next to this script." }
-if (-not (Test-Path $publishScript)) { throw "publish-bridge-url.ps1 not found next to this script." }
+if (-not (Test-Path $publishScript)) { throw "watch-tunnel.ps1 not found next to this script." }
 if (-not (Test-Path $awakeScript)) { throw "keep-awake.ps1 not found next to this script." }
 
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
@@ -71,7 +71,7 @@ $publishSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartI
 
 Register-ScheduledTask -TaskName $publishTaskName -Action $publishAction -Trigger $publishTriggers -Settings $publishSettings `
   -Principal $principal -Force `
-  -Description "Publishes the current Cloudflare tunnel URL to the dashboard (self-heal)." | Out-Null
+  -Description "Keeps two Cloudflare tunnels alive and publishes the healthy one plus a backup (self-heal)." | Out-Null
 
 Write-Host "Installed scheduled task '$publishTaskName'."
 Write-Host "  - runs at logon"

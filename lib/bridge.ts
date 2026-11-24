@@ -25,7 +25,7 @@ export type BridgeSendResult = {
 
 /** Error raised for any bridge failure, with the HTTP status the bridge returned. */
 export class BridgeApiError extends Error {
-  constructor(message: string, readonly status = 502) {
+  constructor(message: string, readonly status = 502, readonly retryable = false) {
     super(message);
     this.name = "BridgeApiError";
   }
@@ -43,8 +43,12 @@ export class BridgeApiError extends Error {
  */
 const BRIDGE_URL_KEY = "bridge.url";
 const BRIDGE_API_KEY_KEY = "bridge.key";
+const BRIDGE_BACKUP_URL_KEY = "bridge.url.backup";
 const SETTINGS_CACHE_MS = 10_000;
-let cached: { base: string; key: string; at: number } | null = null;
+let cached: { base: string; key: string; backup: string; at: number } | null = null;
+// The URL that last answered. A quick tunnel can start returning 530 while the
+// other one is fine, so requests retry the backup and remember what worked.
+let preferredBase: { base: string; at: number } | null = null;
 
 function cleanUrl(value: string) {
   return (value || "").trim().replace(/\/+$/, "");
@@ -60,36 +64,40 @@ export function bridgeEnvKey() {
 
 export function invalidateBridgeUrlCache() {
   cached = null;
+  preferredBase = null;
 }
 
 /** Stored settings first, environment second. Never throws. */
 export async function bridgeConfig() {
   if (cached && Date.now() - cached.at < SETTINGS_CACHE_MS) {
-    return { base: cached.base, key: cached.key, configured: cached.base.length > 0 && cached.key.length > 0 };
+    return { base: cached.base, key: cached.key, backup: cached.backup, configured: cached.base.length > 0 && cached.key.length > 0 };
   }
   let base = bridgeEnvUrl();
   let key = bridgeEnvKey();
+  let backup = "";
   try {
     const rows = await prisma.setting.findMany({
-      where: { key: { in: [BRIDGE_URL_KEY, BRIDGE_API_KEY_KEY] } },
+      where: { key: { in: [BRIDGE_URL_KEY, BRIDGE_BACKUP_URL_KEY, BRIDGE_API_KEY_KEY] } },
       select: { key: true, value: true },
     });
     const storedUrl = cleanUrl(rows.find(row => row.key === BRIDGE_URL_KEY)?.value || "");
+    const storedBackup = cleanUrl(rows.find(row => row.key === BRIDGE_BACKUP_URL_KEY)?.value || "");
     const storedKey = (rows.find(row => row.key === BRIDGE_API_KEY_KEY)?.value || "").trim();
     if (/^https?:\/\/[^\s]+$/i.test(storedUrl)) base = storedUrl;
+    if (/^https?:\/\/[^\s]+$/i.test(storedBackup)) backup = storedBackup;
     if (storedKey.length >= 8) key = storedKey;
   } catch {
     // Database hiccup: the environment fallback keeps the bridge reachable.
   }
-  cached = { base, key, at: Date.now() };
-  return { base, key, configured: base.length > 0 && key.length > 0 };
+  cached = { base, key, backup, at: Date.now() };
+  return { base, key, backup, configured: base.length > 0 && key.length > 0 };
 }
 
 export async function bridgeBaseUrl() {
   return (await bridgeConfig()).base;
 }
 
-export { BRIDGE_URL_KEY, BRIDGE_API_KEY_KEY };
+export { BRIDGE_URL_KEY, BRIDGE_BACKUP_URL_KEY, BRIDGE_API_KEY_KEY };
 
 
 /**
@@ -103,11 +111,7 @@ export function bridgeMinDelayMs() {
   return Math.min(raw, 120000);
 }
 
-async function bridgeRequest<T>(path: string, init: RequestInit = {}, timeoutMs = 25000): Promise<T> {
-  const { base, key, configured } = await bridgeConfig();
-  if (!configured) {
-    throw new BridgeApiError("The QR bridge is offline. Double-click \"Start WhatsApp CRM.bat\" on the PC that runs it, then tap New QR.", 503);
-  }
+async function bridgeRequestOnce<T>(base: string, key: string, path: string, init: RequestInit, timeoutMs: number): Promise<T> {
   const url = new URL(`${base}${path.startsWith("/") ? path : `/${path}`}`);
   url.searchParams.set("apiKey", key);
   const headers = new Headers(init.headers);
@@ -121,7 +125,11 @@ async function bridgeRequest<T>(path: string, init: RequestInit = {}, timeoutMs 
     const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
     throw new BridgeApiError(
       timedOut ? "The WhatsApp bridge did not answer in time." : "Could not reach the WhatsApp bridge server. Check that the tunnel is running.",
-      502
+      502,
+      // A connection-level failure never reached the bridge, so the backup
+      // tunnel can safely serve the same request. Timeouts might be a slow
+      // send, so those are not retried.
+      !timedOut
     );
   }
 
@@ -130,13 +138,49 @@ async function bridgeRequest<T>(path: string, init: RequestInit = {}, timeoutMs 
   try {
     data = raw ? JSON.parse(raw) as T & { status?: boolean; message?: string } : null;
   } catch {
-    throw new BridgeApiError("The WhatsApp bridge returned an unreadable response.", 502);
+    // A dead Cloudflare quick tunnel answers with an HTML error page (HTTP 530).
+    throw new BridgeApiError("The WhatsApp bridge returned an unreadable response.", 502, !response.ok);
   }
-  if (!data) throw new BridgeApiError("The WhatsApp bridge returned an empty response.", 502);
+  if (!data) throw new BridgeApiError("The WhatsApp bridge returned an empty response.", 502, !response.ok);
   if (!response.ok || data.status === false) {
     throw new BridgeApiError(data.message || `WhatsApp bridge request failed (${response.status}).`, response.status || 502);
   }
   return data;
+}
+
+async function bridgeRequest<T>(path: string, init: RequestInit = {}, timeoutMs = 25000): Promise<T> {
+  const { base, key, backup, configured } = await bridgeConfig();
+  if (!configured) {
+    throw new BridgeApiError("The QR bridge is offline. Double-click \"Start WhatsApp CRM.bat\" on the PC that runs it, then tap New QR.", 503);
+  }
+
+  // Another tunnel answered recently: start there, then fall back to the
+  // primary and finally to the stored backup. One dead quick tunnel is thus
+  // invisible to the dashboard instead of an "offline" screen.
+  const targets: string[] = [];
+  const add = (value: string) => { if (value && !targets.includes(value)) targets.push(value); };
+  if (preferredBase && Date.now() - preferredBase.at < 120_000 && (preferredBase.base === base || preferredBase.base === backup)) {
+    add(preferredBase.base);
+  }
+  add(base);
+  add(backup);
+
+  let lastError: BridgeApiError | null = null;
+  for (let index = 0; index < targets.length; index += 1) {
+    const target = targets[index];
+    try {
+      const data = await bridgeRequestOnce<T>(target, key, path, init, timeoutMs);
+      preferredBase = target === base ? null : { base: target, at: Date.now() };
+      return data;
+    } catch (error) {
+      const bridgeError = error instanceof BridgeApiError
+        ? error
+        : new BridgeApiError("Could not reach the WhatsApp bridge server.", 502, true);
+      lastError = bridgeError;
+      if (!bridgeError.retryable || index === targets.length - 1) throw bridgeError;
+    }
+  }
+  throw lastError ?? new BridgeApiError("Could not reach the WhatsApp bridge server.", 502);
 }
 
 export async function bridgeSessions(timeoutMs = 15000) {
@@ -184,15 +228,44 @@ export async function bridgeRestartSession(sessionId: string) {
  * The bridge answers with an HTML page, so the body is intentionally ignored.
  */
 export async function bridgeStartSession(sessionId: string) {
-  const { base, key, configured } = await bridgeConfig();
+  const { base, key, backup, configured } = await bridgeConfig();
   if (!configured) throw new BridgeApiError("The QR bridge is offline. Double-click \"Start WhatsApp CRM.bat\" on the PC that runs it, then tap New QR.", 503);
-  const url = new URL(`${base}/session/add/${encodeURIComponent(sessionId)}`);
-  url.searchParams.set("apiKey", key);
-  try {
-    await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
-  } catch {
-    // The next QR poll reports the real state; a slow page render is not fatal.
+  const targets = [base, ...(backup && backup !== base ? [backup] : [])];
+  for (const target of targets) {
+    const url = new URL(`${target}/session/add/${encodeURIComponent(sessionId)}`);
+    url.searchParams.set("apiKey", key);
+    try {
+      const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) });
+      if (response.ok || response.status < 500) return;
+    } catch {
+      // Try the other tunnel; the next QR poll reports the real state anyway.
+    }
   }
+}
+
+/**
+ * True when either tunnel answers. Used by the health/diagnostics endpoint so a
+ * single dead quick tunnel does not report the whole bridge as offline.
+ */
+export async function bridgeProbe() {
+  const { base, backup, key, configured } = await bridgeConfig();
+  if (!configured) return { reachable: "no", url: base, via: null as string | null };
+  const targets = [base, ...(backup && backup !== base ? [backup] : [])];
+  let last = "no";
+  for (const target of targets) {
+    try {
+      const response = await fetch(`${target}/sessions/status`, {
+        headers: { "x-api-key": key },
+        cache: "no-store",
+        signal: AbortSignal.timeout(6000),
+      });
+      if (response.ok) return { reachable: "yes", url: base, via: target === base ? null : target };
+      last = `http-${response.status}`;
+    } catch {
+      last = "no";
+    }
+  }
+  return { reachable: last, url: base, via: null as string | null };
 }
 
 /** Maps a bridge session status onto the statuses the dashboard already knows. */

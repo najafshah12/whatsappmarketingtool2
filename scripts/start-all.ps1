@@ -95,116 +95,16 @@ try {
   }
 
   # ---------------------------------------------------------------- 2. tunnel
-  # cloudflared keeps retrying forever, but a revoked quick tunnel can never
-  # come back: the only fix is a new tunnel, which is what this section does.
-  function Test-Tunnel([string]$url) {
-    if (-not $url) { return $false }
-    try {
-      $response = Invoke-WebRequest -Uri "$url/sessions/status" -Headers @{ "x-api-key" = $apiKey } -UseBasicParsing -TimeoutSec 12
-      if ($response.StatusCode -ne 200) { return $false }
-      # Cloudflare serves its own HTML error pages with a 200 in some cases.
-      $null = $response.Content | ConvertFrom-Json
-      return $true
-    } catch { return $false }
-  }
-
-  # Tell the deployed app where the bridge is now. The URL is stored in the
-  # database, so this takes effect immediately - no Vercel redeploy needed.
-  function Publish-BridgeUrl([string]$url) {
-    if (-not $workerSecret) { return $false }
-    try {
-      $body = @{ url = $url; key = $apiKey } | ConvertTo-Json -Compress
-      $result = Invoke-RestMethod -Method Post -Uri "$appUrl/api/bridge/url" -Headers @{ Authorization = "Bearer $workerSecret" } -Body $body -ContentType "application/json" -TimeoutSec 45
-      Write-Log "app bridge URL published ($($result.reachable)): $url"
-      return ($result.reachable -eq "yes")
-    } catch {
-      Write-Log "app bridge URL publish failed: $($_.Exception.Message)"
-      return $false
-    }
-  }
-
-  $cachedUrl = if (Test-Path $cacheFile) { (Get-Content $cacheFile -Raw).Trim() } else { "" }
-  $tunnelOk = Test-Tunnel $cachedUrl
-  foreach ($wait in @(6, 10)) {
-    if ($tunnelOk) { break }
-    # Quick tunnels stutter for a few seconds; never replace a working one.
-    Start-Sleep -Seconds $wait
-    $tunnelOk = Test-Tunnel $cachedUrl
-  }
-
-  if ($tunnelOk) {
-    Say "tunnel   : running ($cachedUrl)"
-    if (Publish-BridgeUrl $cachedUrl) {
-      Say "app      : bridge URL confirmed"
-    } else {
-      Say "app      : could not confirm the bridge URL - retrying next cycle"
-    }
+  # Two Cloudflare quick tunnels run in parallel; scripts\watch-tunnel.ps1
+  # health-checks both, publishes the healthy one plus a backup to the app, and
+  # recycles only the dead one. The dashboard fails over between them, so one
+  # tunnel dropping no longer takes the whole app offline.
+  $watchScript = Join-Path $PSScriptRoot "watch-tunnel.ps1"
+  if (Test-Path $watchScript) {
+    Say "tunnel   : supervised by watch-tunnel.ps1 (2 tunnels, failover)"
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $watchScript -IgnoreStackLock
   } else {
-    Say "tunnel   : (re)starting ..."
-    Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-
-    $tunnelLog = Join-Path $logDir "tunnel.log"
-    Remove-Item $tunnelLog -Force -ErrorAction SilentlyContinue
-    # HTTP/2 + IPv4: the QUIC/IPv6 path is what kept timing out on this network.
-    Start-Process -FilePath $cloudflared `
-      -ArgumentList "tunnel", "--url", "http://localhost:3000", "--no-autoupdate", "--protocol", "http2", "--edge-ip-version", "4" `
-      -WorkingDirectory $tunnelDir -WindowStyle Hidden `
-      -RedirectStandardError $tunnelLog -RedirectStandardOutput "$tunnelLog.out"
-
-    $newUrl = $null
-    for ($i = 0; $i -lt 90; $i++) {
-      Start-Sleep -Seconds 1
-      if (Test-Path $tunnelLog) {
-        $match = Select-String -Path $tunnelLog -Pattern "https://[a-z0-9-]+\.trycloudflare\.com" -AllMatches -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($match) { $newUrl = $match.Matches[0].Value; break }
-      }
-    }
-    if (-not $newUrl) { throw "cloudflared did not produce a URL. See logs\tunnel.log" }
-
-    Say "tunnel   : new URL $newUrl"
-    Write-Log "tunnel restarted: $newUrl"
-    [System.IO.File]::WriteAllText($cacheFile, $newUrl)
-
-    # Publish immediately. A fresh quick tunnel can take minutes to answer, and
-    # if the PC sleeps or the run is killed in that window the app would keep
-    # pointing at the dead URL. The retry below only confirms it.
-    $published = Publish-BridgeUrl $newUrl
-
-    $ready = $false
-    for ($i = 0; $i -lt 40; $i++) {
-      Start-Sleep -Seconds 3
-      if (Test-Tunnel $newUrl) { $ready = $true; break }
-    }
-    if (-not $ready) {
-      # DNS for a fresh quick tunnel can take a moment; keep the URL anyway and
-      # let the next 3-minute cycle confirm it.
-      Write-Log "new tunnel URL not answering yet: $newUrl"
-      Say "tunnel   : still warming up, keeping it"
-    } elseif (-not $published) {
-      $published = Publish-BridgeUrl $newUrl
-    }
-    if ($published) {
-      Say "app      : bridge URL switched live (no redeploy needed)"
-    } elseif (Test-Path $vercel) {
-      # Legacy fallback: only needed if the app endpoint itself is unreachable.
-      Say "app      : endpoint unreachable, updating Vercel env + redeploying ..."
-      Push-Location $root
-      try {
-        foreach ($target in @("production", "preview")) {
-          node $vercel env rm WA_BRIDGE_URL $target -y 2>&1 | Out-Null
-          node $vercel env add WA_BRIDGE_URL $target --value "$newUrl" --type config --yes 2>&1 | Out-Null
-        }
-        node $vercel deploy --prod --yes 2>&1 | Out-Null
-        Write-Log "vercel env + deploy updated for $newUrl"
-        Say "app      : deploy ready"
-      } catch {
-        Write-Log "vercel update failed: $($_.Exception.Message)"
-        Say "app      : update failed - run scripts\start-all.ps1 again"
-      } finally { Pop-Location }
-    } else {
-      Say "app      : set the URL manually: $newUrl"
-    }
+    Say "tunnel   : watch-tunnel.ps1 is missing"
   }
 
   # ---------------------------------------------------------------- 3. worker

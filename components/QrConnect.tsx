@@ -55,7 +55,6 @@ export default function QrConnect({ account, takenSessions, onSaved, onConnected
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [retry, setRetry] = useState(0);
-  const [seconds, setSeconds] = useState(3);
   const connectedRef = useRef(false);
   // Next free session name, so adding several numbers stays predictable.
   const nextSession = useCallback((extra?: string | null) => {
@@ -79,12 +78,13 @@ export default function QrConnect({ account, takenSessions, onSaved, onConnected
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  // The bridge rotates the QR roughly every 20s, so poll while the dialog is open.
+  // The bridge rotates the QR roughly every 20s. Poll for the status only and
+  // keep the current image on screen until a genuinely new code arrives, so the
+  // QR stays still long enough to be scanned.
   useEffect(() => {
     if (!sender) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
-    setSeconds(3);
 
     const load = async () => {
       try {
@@ -94,7 +94,17 @@ export default function QrConnect({ account, takenSessions, onSaved, onConnected
           return body as QrPayload;
         });
         if (cancelled) return;
-        setState(data);
+        // Same reference when nothing changed: no re-render, no image flicker.
+        setState(previous => {
+          if (previous
+            && previous.status === data.status
+            && previous.bridgeStatus === data.bridgeStatus
+            && previous.qr === data.qr
+            && previous.phone === data.phone) {
+            return previous;
+          }
+          return data;
+        });
         setError("");
         if (data.status === "connected") {
           if (!connectedRef.current) {
@@ -107,20 +117,12 @@ export default function QrConnect({ account, takenSessions, onSaved, onConnected
         if (cancelled) return;
         setError(err instanceof Error ? err.message : "Could not load the QR code.");
       }
-      setSeconds(3);
-      timer = setTimeout(() => void load(), 3000);
+      timer = setTimeout(() => void load(), 6000);
     };
 
     void load();
     return () => { cancelled = true; clearTimeout(timer); };
   }, [sender, retry]);
-
-  // Small countdown so the auto-refresh feels intentional instead of random.
-  useEffect(() => {
-    if (!sender || connected || error) return;
-    const id = setInterval(() => setSeconds(value => (value <= 1 ? 3 : value - 1)), 1000);
-    return () => clearInterval(id);
-  }, [sender, connected, error]);
 
   const createSender = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -179,7 +181,6 @@ export default function QrConnect({ account, takenSessions, onSaved, onConnected
     setState(null);
     setError("");
     setRetry(0);
-    setSeconds(3);
     connectedRef.current = false;
   };
 
@@ -256,7 +257,7 @@ export default function QrConnect({ account, takenSessions, onSaved, onConnected
 
               <div className="qr-stage-foot">
                 <span className={`qr-live ${connected ? "on" : ""}`}><i />{connected ? "Session active" : "Waiting for scan"}</span>
-                {!connected && state?.qr && <span className="qr-timer"><RefreshCw size={12} />Refreshes in {seconds}s</span>}
+                {!connected && state?.qr && <span className="qr-timer"><RefreshCw size={12} />Code 20s ke liye valid hai</span>}
               </div>
 
               {error && (
