@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
 import { accountAccessToken, phoneForWhatsAppApi, sendCloudMessage, WhatsAppApiError } from "@/lib/whatsapp";
-import { BridgeApiError, bridgeMinDelayMs, bridgeSend, renderBridgeMessage } from "@/lib/bridge";
+import { BridgeApiError, bridgeMinDelayMs, bridgeSend, renderBridgeMessage, syncBridgeAccountStatuses } from "@/lib/bridge";
 
 type CloudSendResponse = { messages?: { id?: string }[] };
 type SenderAccount = {
@@ -68,16 +68,35 @@ export async function sendCampaignBatch(campaignId: string, batchSize = 10, opti
 
   // Senders: use the assigned numbers, and when the operator assigned none,
   // loop over every connected number so campaigns run from the whole pool.
-  const assignedAccounts = (campaign.accountAssignments.map(item => item.account) as SenderAccount[]).filter(isSendable);
   const templateOwnerId = campaign.template?.accountId || null;
-  const pool = assignedAccounts.length
-    ? assignedAccounts
-    : ((await prisma.whatsAppAccount.findMany({ where: { status: "connected" }, orderBy: { createdAt: "asc" } })) as SenderAccount[]).filter(isSendable);
 
-  // A Meta template only exists inside its own WABA, so never rotate that
-  // template through a different Meta number. QR senders are unaffected.
-  const usable = pool.filter(account => isBridgeAccount(account) || !templateOwnerId || account.id === templateOwnerId);
-  const accounts = [...usable].sort((a, b) => Number(b.id === templateOwnerId) - Number(a.id === templateOwnerId));
+  const loadConnectedPool = async () =>
+    (await prisma.whatsAppAccount.findMany({ where: { status: "connected" }, orderBy: { createdAt: "asc" } })) as SenderAccount[];
+
+  const buildAccounts = (assignments: typeof campaign.accountAssignments, connectedPool: SenderAccount[]) => {
+    const assignedAccounts = (assignments.map(item => item.account) as SenderAccount[]).filter(isSendable);
+    const pool = assignedAccounts.length ? assignedAccounts : connectedPool.filter(isSendable);
+    // A Meta template only exists inside its own WABA, so never rotate that
+    // template through a different Meta number. QR senders are unaffected.
+    const usable = pool.filter(account => isBridgeAccount(account) || !templateOwnerId || account.id === templateOwnerId);
+    return [...usable].sort((a, b) => Number(b.id === templateOwnerId) - Number(a.id === templateOwnerId));
+  };
+
+  let accounts = buildAccounts(campaign.accountAssignments, await loadConnectedPool());
+
+  if (accounts.length === 0) {
+    // The QR dialog is the usual status writer. If it was closed right after the
+    // scan, the row still says "disconnected" while the bridge is connected:
+    // ask the bridge and re-read before giving up on this campaign.
+    const healed = await syncBridgeAccountStatuses().catch(() => false);
+    if (healed) {
+      const fresh = await prisma.campaign.findUnique({
+        where: { id: campaignId },
+        include: { accountAssignments: { include: { account: true }, orderBy: { assignedAt: "asc" } } },
+      });
+      accounts = buildAccounts(fresh?.accountAssignments ?? campaign.accountAssignments, await loadConnectedPool());
+    }
+  }
 
   if (accounts.length === 0) {
     const expiredAccount = (campaign.accountAssignments.map(item => item.account) as SenderAccount[]).find(item => item.status === "expired");

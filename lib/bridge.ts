@@ -276,6 +276,47 @@ export function bridgeAccountStatus(status: string): "connected" | "attention" |
 }
 
 /**
+ * Copies the bridge's live session state into the database.
+ *
+ * The QR dialog is the normal writer, but the operator often closes it right
+ * after scanning. The sender row then keeps saying "disconnected" while the
+ * bridge is happily connected, and the campaign worker refuses to send with
+ * "Connect at least one sender" forever. Asking the bridge directly heals it.
+ *
+ * A session the bridge does not report at all is left untouched (a bridge
+ * restart means "unknown", not "logged out").
+ */
+export async function syncBridgeAccountStatuses() {
+  const sessions = await bridgeSessions(8000);
+  const byId = new Map(sessions.accounts.map(item => [item.sessionId, item]));
+  if (byId.size === 0) return false;
+
+  const rows = await prisma.whatsAppAccount.findMany({
+    where: { provider: "bridge", bridgeSessionId: { not: null } },
+    select: { id: true, bridgeSessionId: true, status: true, phone: true, connectedAt: true },
+  });
+
+  let healed = false;
+  for (const row of rows) {
+    const session = byId.get(row.bridgeSessionId as string);
+    if (!session) continue;
+    const status = bridgeAccountStatus(session.status);
+    const phone = bridgePhone(session.phone ?? null);
+    if (status === row.status && (!phone || phone === row.phone)) continue;
+    await prisma.whatsAppAccount.update({
+      where: { id: row.id },
+      data: {
+        status,
+        ...(phone ? { phone } : {}),
+        ...(status === "connected" ? { connectedAt: row.connectedAt || new Date() } : {}),
+      },
+    });
+    if (status === "connected") healed = true;
+  }
+  return healed;
+}
+
+/**
  * Renders a template body / campaign message as plain text for the bridge.
  * Meta uses {{1}} name, {{2}} phone, {{3}} email; the named variants are
  * accepted too so hand-written campaigns keep working.
