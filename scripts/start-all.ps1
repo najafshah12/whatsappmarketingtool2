@@ -113,6 +113,9 @@ try {
     Say "worker   : running"
   } else {
     Say "worker   : starting ..."
+    # 15s ticks: a message that becomes due is picked up promptly, and a tick
+    # that has nothing to do returns immediately (no long sleep in the request).
+    $env:WORKER_EVERY_SECONDS = "15"
     Start-Process -FilePath "node" -ArgumentList "scripts\campaign-worker.mjs" -WorkingDirectory $root -WindowStyle Hidden `
       -RedirectStandardOutput (Join-Path $logDir "worker.log") `
       -RedirectStandardError (Join-Path $logDir "worker.err.log")

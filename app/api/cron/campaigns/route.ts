@@ -55,6 +55,11 @@ export async function GET(req: Request) {
         remaining = result.remaining;
         status = result.status;
         if (result.status === "completed" || result.remaining === 0) break;
+        // Nothing is due yet: the next worker tick will pick it up. Sleeping
+        // here would just waste the request's time budget.
+        if (result.nextInMs && result.nextInMs > 0 && result.sent === 0) break;
+        // The bridge/tunnel is unreachable; retrying right away cannot help.
+        if (result.blocked) break;
         if (result.sent === 0 && result.failed === 0) break;
       }
       results.push({ campaignId: campaign.id, sent, failed, remaining, status, batches });

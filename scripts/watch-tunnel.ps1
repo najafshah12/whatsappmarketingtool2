@@ -114,14 +114,48 @@ try {
     try { $payload | ConvertTo-Json -Depth 5 -Compress | Set-Content -Path $stateFile -Encoding UTF8 } catch { }
   }
 
+  # The home router's DNS likes to cache the NXDOMAIN of a brand-new quick-tunnel
+  # hostname for hours. The tunnel itself is perfectly fine (Vercel resolves it
+  # through public DNS), so a local "name does not exist" must never mark a slot
+  # dead - that would recycle a working tunnel and rotate the URL forever.
+  $dnsCache = @{}
+  function Resolve-PublicIp([string]$hostName) {
+    if ($dnsCache.ContainsKey($hostName)) { return $dnsCache[$hostName] }
+    $ip = $null
+    foreach ($server in @("8.8.8.8", "8.8.4.4")) {
+      try {
+        $answer = Resolve-DnsName -Name $hostName -Server $server -Type A -ErrorAction Stop |
+          Where-Object { $_.IPAddress } | Select-Object -First 1
+        if ($answer) { $ip = $answer.IPAddress; break }
+      } catch { }
+    }
+    $dnsCache[$hostName] = $ip
+    return $ip
+  }
+
   function Test-Health([string]$url) {
     if (-not $url) { return $false }
     try {
       $response = Invoke-WebRequest -Uri "$url/health" -UseBasicParsing -TimeoutSec 10
-      if ($response.StatusCode -ne 200) { return $false }
-      $data = $response.Content | ConvertFrom-Json
-      return ($data.status -eq $true)
-    } catch { return $false }
+      if ($response.StatusCode -eq 200) {
+        $data = $response.Content | ConvertFrom-Json
+        return ($data.status -eq $true)
+      }
+    } catch {
+      # System DNS failed. Retry the same URL against the real Cloudflare edge IP.
+      $hostName = ([uri]$url).Host
+      $ip = Resolve-PublicIp $hostName
+      if ($ip -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+        try {
+          $raw = & curl.exe -s -m 12 --resolve "$($hostName):443:$ip" "$url/health"
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            $data = $raw | ConvertFrom-Json
+            return ($data.status -eq $true)
+          }
+        } catch { }
+      }
+    }
+    return $false
   }
 
   function Stop-Slot([string]$slot) {

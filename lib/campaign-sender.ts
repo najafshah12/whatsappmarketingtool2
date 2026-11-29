@@ -39,6 +39,21 @@ export type SendBatchOptions = {
   deadline?: number;
 };
 
+/** How many automatic retries a message gets before it is marked failed. */
+const MAX_RETRIES = 6;
+/** A "sending" row older than this was left behind by a killed function. */
+const STALE_SENDING_MS = 3 * 60 * 1000;
+
+function retryCount(errorText: string | null | undefined) {
+  const match = /^retry:(\d+)\|/.exec(errorText || "");
+  return match ? Number(match[1]) : 0;
+}
+
+function retryReason(reason: string) {
+  // Strip an earlier retry marker so it does not pile up.
+  return reason.replace(/^retry:\d+\|/, "");
+}
+
 export async function sendCampaignBatch(campaignId: string, batchSize = 10, options: SendBatchOptions = {}) {
   const campaign = await prisma.campaign.findUnique({
     where: { id: campaignId },
@@ -91,6 +106,25 @@ export async function sendCampaignBatch(campaignId: string, batchSize = 10, opti
     where: { campaignId, status: "queued", OR: [{ contact: { is: { optedOut: true } } }, { contact: { is: { marketingOptIn: false } } }] },
     data: { status: "skipped", error: "Contact does not have current marketing consent." },
   });
+
+  // A serverless function can be killed right after a row is claimed as
+  // "sending" (60s limit, cold stop, deploy). Such a row used to stay "sending"
+  // forever, so the campaign reported a remaining count that never drained and
+  // the queue looked stuck. Anything still "sending" with no claim event in the
+  // last three minutes is put back in the queue.
+  const staleCutoff = new Date(Date.now() - STALE_SENDING_MS);
+  const stale = await prisma.message.findMany({
+    where: { campaignId, status: "sending", events: { none: { status: "sending", timestamp: { gt: staleCutoff } } } },
+    select: { id: true },
+    take: 50,
+  });
+  if (stale.length) {
+    await prisma.message.updateMany({
+      where: { id: { in: stale.map(row => row.id) } },
+      data: { status: "queued", error: "retry:0|Requeued after an interrupted send." },
+    });
+  }
+
   const queued = await prisma.message.findMany({
     where: { campaignId, status: "queued", contact: { is: { optedOut: false, marketingOptIn: true } } },
     include: { contact: { select: { id: true, name: true, phone: true, email: true } } },
@@ -101,11 +135,11 @@ export async function sendCampaignBatch(campaignId: string, batchSize = 10, opti
     const grouped = await prisma.message.groupBy({ by: ["status"], where: { campaignId }, _count: { _all: true } });
     const counts = Object.fromEntries(grouped.map(row => [row.status, row._count._all]));
     if ((counts.queued || 0) === 0 && (counts.sending || 0) > 0) {
-      return { sent: 0, failed: 0, remaining: counts.sending || 0, status: "running" };
+      return { sent: 0, failed: 0, remaining: counts.sending || 0, status: "running", nextInMs: 0, blocked: false };
     }
     if ((counts.queued || 0) === 0) {
       await prisma.campaign.update({ where: { id: campaignId }, data: { status: "completed", sentAt: campaign.sentAt || new Date(), delivered: counts.delivered || 0, read: counts.read || 0, failed: counts.failed || 0 } });
-      return { sent: 0, failed: 0, remaining: 0, status: "completed" };
+      return { sent: 0, failed: 0, remaining: 0, status: "completed", nextInMs: 0, blocked: false };
     }
     throw new Error("No consented, queued recipients remain in this campaign.");
   }
@@ -144,16 +178,33 @@ export async function sendCampaignBatch(campaignId: string, batchSize = 10, opti
   // inside the serverless limit.
   const reserveMs = usesBridge ? 22_000 : 5_000;
 
+  // Reported back so the caller knows when the next message becomes due.
+  let nextInMs = 0;
+  // Set when the transport is down: the remaining messages stay queued and the
+  // caller stops instead of hammering a dead bridge with the whole batch.
+  let blocked = false;
+
   for (const message of queued) {
-    const waitMs = lastAttemptAt > 0 && intervalMs > 0
-      ? Math.max(0, intervalMs + Math.round(Math.random() * jitterMs) - (Date.now() - lastAttemptAt))
+    if (options.deadline && Date.now() + reserveMs >= options.deadline) break;
+
+    const elapsedMs = lastAttemptAt > 0 ? Date.now() - lastAttemptAt : Number.MAX_SAFE_INTEGER;
+    const dueInMs = lastAttemptAt > 0 && intervalMs > 0
+      ? Math.max(0, intervalMs + Math.round(Math.random() * jitterMs) - elapsedMs)
       : 0;
-    // Leaving the message queued is safe: the next batch (or cron run) picks it up.
-    if (options.deadline && Date.now() + waitMs + reserveMs >= options.deadline) break;
-    if (waitMs > 0) await wait(waitMs);
+    if (dueInMs > 1_000) {
+      // Not due yet. Never sleep through a serverless request: with a 50s
+      // interval the old code spent the whole budget waiting, sent exactly one
+      // message per call and made a 480-message campaign look frozen. Report the
+      // wait and let the worker tick pick the message up when it is due.
+      nextInMs = dueInMs;
+      break;
+    }
+    if (dueInMs > 0) await wait(dueInMs);
 
     const claim = await prisma.message.updateMany({ where: { id: message.id, status: "queued" }, data: { status: "sending", error: null } });
     if (claim.count !== 1) continue;
+    // Claim timestamp, so a function killed mid-send can be detected later.
+    await prisma.messageEvent.create({ data: { messageId: message.id, status: "sending" } }).catch(() => undefined);
     try {
       const account = accounts[(ordinal.get(message.id) ?? 0) % accounts.length];
       lastAttemptAt = Date.now();
@@ -209,15 +260,29 @@ export async function sendCampaignBatch(campaignId: string, batchSize = 10, opti
         ? error.message
         : error instanceof Error ? error.message : "Send failed.";
       let eventStatus = "failed";
+      // A dead tunnel / offline bridge is temporary: the recipient must not be
+      // burned for it. Requeue with a retry counter instead of marking failed.
+      const transportDown = error instanceof BridgeApiError
+        ? (error.retryable || error.status === 400 || error.status === 502 || error.status === 503 || error.status === 504)
+        : error instanceof Error && /fetch failed|network|socket|timeout|ECONN|ETIMEDOUT|EAI_AGAIN/i.test(error.message);
+
       if (error instanceof BridgeApiError && error.status === 404) {
         reason = `Number is not registered on WhatsApp. ${reason}`.trim();
         eventStatus = "invalid";
-      } else if (error instanceof BridgeApiError && error.status === 400) {
-        // A bridge 400 means that sender is not connected: let the next batch
-        // retry the message instead of burning the recipient.
-        await prisma.message.update({ where: { id: message.id }, data: { status: "queued", error: reason.slice(0, 500) } });
-        failed += 1;
-        continue;
+      } else if (transportDown) {
+        const attempts = retryCount(message.error) + 1;
+        const clean = retryReason(reason).slice(0, 400);
+        if (attempts <= MAX_RETRIES) {
+          await prisma.message.update({
+            where: { id: message.id },
+            data: { status: "queued", error: `retry:${attempts}|${clean}` },
+          });
+          blocked = true;
+          // Stop this batch: the bridge is unreachable, so the next message
+          // would fail the same way. The worker retries after a short pause.
+          break;
+        }
+        reason = `Gave up after ${MAX_RETRIES} retries. ${clean}`;
       }
       await prisma.$transaction([
         prisma.message.update({ where: { id: message.id }, data: { status: "failed", error: reason.slice(0, 500) } }),
@@ -241,6 +306,6 @@ export async function sendCampaignBatch(campaignId: string, batchSize = 10, opti
       failed: counts.failed || 0,
     },
   });
-  await prisma.auditLog.create({ data: { action: "campaign.batch_sent", entity: "campaign", entityId: campaignId, detail: { sent, failed, remaining } } });
-  return { sent, failed, remaining, status: nextStatus };
+  await prisma.auditLog.create({ data: { action: "campaign.batch_sent", entity: "campaign", entityId: campaignId, detail: { sent, failed, remaining, blocked } } });
+  return { sent, failed, remaining, status: nextStatus, nextInMs, blocked };
 }
